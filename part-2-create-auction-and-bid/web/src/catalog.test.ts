@@ -13,9 +13,12 @@ describe('catalog formatting', () => {
     expect(formatTimeLeft('2026-08-20T11:59:00.000Z', now)).toBe('Ended');
   });
 
-  it('parses dollar input into exact integer cents', () => {
+  it('parses positive USD amounts into exact integer cents', () => {
     expect(parseDollarsToCents('1250')).toBe(125000);
     expect(parseDollarsToCents('1250.09')).toBe(125009);
+    expect(parseDollarsToCents('0.01')).toBe(1);
     expect(parseDollarsToCents('12.999')).toBeNull();
+    expect(parseDollarsToCents('0')).toBeNull();
+    expect(parseDollarsToCents('21474836.48')).toBeNull();
   });
 });

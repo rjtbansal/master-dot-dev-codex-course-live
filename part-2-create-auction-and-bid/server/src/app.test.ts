@@ -1,27 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import pg from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import { buildApp } from './app.js';
 
 const app = buildApp();
-const connectionString = process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55432/auction_part_2';
-const testTitle = 'Vitest liquid cooling manifold';
-const bidTestTitle = 'Vitest bid target accelerator';
-
-async function removeTestAuction() {
-  const client = new pg.Client({ connectionString });
-  await client.connect();
-  try {
-    await client.query('DELETE FROM auctions WHERE title = ANY($1::text[])', [[testTitle, bidTestTitle]]);
-  } finally {
-    await client.end();
-  }
-}
-
-beforeAll(removeTestAuction);
-afterAll(async () => {
-  await app.close();
-  await removeTestAuction();
-});
+afterAll(() => app.close());
 
 describe('marketplace read API', () => {
   it('reports a healthy database', async () => {
@@ -72,124 +55,72 @@ describe('marketplace read API', () => {
     });
   });
 
-  it('validates and persists a new auction for the active user', async () => {
-    const invalidResponse = await app.inject({
-      method: 'POST',
-      url: '/api/auctions',
-      payload: {
-        userId: 10,
-        title: testTitle,
-        category: 'Cooling',
-        description: 'A test listing that should be rejected because its closing time has passed.',
-        condition: 'Bench tested',
-        location: 'Madison, WI',
-        startingPriceCents: 125000,
-        endsAt: '2020-01-01T00:00:00.000Z',
-      },
-    });
-    expect(invalidResponse.statusCode).toBe(400);
+  it('supports category filters and rejects invalid query parameters', async () => {
+    const filtered = await app.inject({ method: 'GET', url: '/api/auctions?q=H100&category=GPUs' });
+    expect(filtered.statusCode).toBe(200);
+    expect(filtered.json()).toEqual([expect.objectContaining({ slug: 'nvidia-h100-sxm-80gb' })]);
 
-    const createResponse = await app.inject({
-      method: 'POST',
-      url: '/api/auctions',
-      payload: {
-        userId: 10,
-        title: testTitle,
-        category: 'Cooling',
-        description: 'A stainless distribution manifold tested under sustained pressure.',
-        condition: 'Bench tested',
-        location: 'Madison, WI',
-        startingPriceCents: 125000,
-        endsAt: new Date(Date.now() + 86_400_000).toISOString(),
-      },
-    });
-    expect(createResponse.statusCode).toBe(201);
-
-    const detailResponse = await app.inject({
-      method: 'GET',
-      url: `/api/auctions/${createResponse.json().slug}`,
-    });
-    expect(detailResponse.statusCode).toBe(200);
-    expect(detailResponse.json()).toMatchObject({
-      title: testTitle,
-      art: 'cooling',
-      currentPriceCents: 125000,
-      seller: { id: 10, displayName: 'Marcus Green' },
-      specs: [],
-    });
+    const invalid = await app.inject({ method: 'GET', url: '/api/auctions?category=unknown' });
+    expect(invalid.statusCode).toBe(400);
+    const missing = await app.inject({ method: 'GET', url: '/api/auctions/not-a-real-auction' });
+    expect(missing.statusCode).toBe(404);
   });
+});
 
-  it('rejects invalid bidders and amounts, then stores accepted bid history', async () => {
-    const createResponse = await app.inject({
-      method: 'POST',
-      url: '/api/auctions',
-      payload: {
-        userId: 10,
-        title: bidTestTitle,
-        category: 'GPUs',
-        description: 'A dedicated accelerator listing used to verify sequential bid behavior.',
-        condition: 'Used · Fully tested',
-        location: 'Des Moines, IA',
-        startingPriceCents: 200000,
-        endsAt: new Date(Date.now() + 86_400_000).toISOString(),
-      },
-    });
-    expect(createResponse.statusCode).toBe(201);
-    const slug = createResponse.json().slug as string;
+describe('auction publishing API', () => {
+  it('rejects invalid auctions and publishes unique listings for the active seller', async () => {
+    const title = `Vitest accelerator with a long equipment name for URL verification ${randomUUID()}`;
+    const endsAt = new Date(Date.now() + 3_600_000).toISOString();
+    const payload = {
+      userId: 10,
+      title,
+      category: 'GPUs',
+      description: 'Tested under sustained accelerator load.',
+      condition: 'Used · Fully tested',
+      location: 'Madison, WI',
+      startingPriceCents: 125009,
+      endsAt,
+    };
 
-    const selfBid = await app.inject({
-      method: 'POST', url: `/api/auctions/${slug}/bids`,
-      payload: { userId: 10, amountCents: 200100 },
-    });
-    expect(selfBid.statusCode).toBe(409);
-
-    const lowBid = await app.inject({
-      method: 'POST', url: `/api/auctions/${slug}/bids`,
-      payload: { userId: 9, amountCents: 200099 },
-    });
-    expect(lowBid.statusCode).toBe(409);
-    expect(lowBid.json()).toMatchObject({ minimumBidCents: 200100 });
-
-    const firstBid = await app.inject({
-      method: 'POST', url: `/api/auctions/${slug}/bids`,
-      payload: { userId: 9, amountCents: 200100 },
-    });
-    expect(firstBid.statusCode).toBe(201);
-    expect(firstBid.json()).toMatchObject({
-      amountCents: 200100,
-      bidder: { id: 9, displayName: 'Zoe Patel' },
-    });
-
-    const secondBid = await app.inject({
-      method: 'POST', url: `/api/auctions/${slug}/bids`,
-      payload: { userId: 8, amountCents: 200300 },
-    });
-    expect(secondBid.statusCode).toBe(201);
-
-    const detail = await app.inject({ method: 'GET', url: `/api/auctions/${slug}` });
-    expect(detail.statusCode).toBe(200);
-    expect(detail.json()).toMatchObject({
-      currentPriceCents: 200300,
-      bidCount: 2,
-      currentBidder: 'eli',
-      bidHistory: [
-        { amountCents: 200300, bidder: { id: 8, displayName: 'Eli Martin' } },
-        { amountCents: 200100, bidder: { id: 9, displayName: 'Zoe Patel' } },
-      ],
-    });
-
-    const client = new pg.Client({ connectionString });
-    await client.connect();
     try {
-      await client.query('UPDATE auctions SET ends_at = now() - interval \'1 minute\' WHERE slug = $1', [slug]);
+      for (const invalidFields of [
+        { endsAt: '2020-01-01T00:00:00.000Z' },
+        { startingPriceCents: 0 },
+        { startingPriceCents: 1250.5 },
+        { userId: 99999 },
+        { title: '  ' },
+        { category: 'Other' },
+      ]) {
+        const response = await app.inject({ method: 'POST', url: '/api/auctions', payload: { ...payload, ...invalidFields } });
+        expect(response.statusCode).toBe(400);
+      }
+
+      const responses = await Promise.all([
+        app.inject({ method: 'POST', url: '/api/auctions', payload }),
+        app.inject({ method: 'POST', url: '/api/auctions', payload }),
+      ]);
+      expect(responses.map((response) => response.statusCode)).toEqual([201, 201]);
+      const slugs = responses.map((response) => response.json<{ slug: string }>().slug);
+      expect(new Set(slugs).size).toBe(2);
+      expect(slugs.every((slug) => slug.length <= 100)).toBe(true);
+
+      const detail = await app.inject({ method: 'GET', url: `/api/auctions/${slugs[0]}` });
+      expect(detail.statusCode).toBe(200);
+      expect(detail.json()).toMatchObject({
+        title, art: 'gpu', currentPriceCents: 125009, endsAt, bidCount: 0,
+        seller: { id: 10, displayName: 'Marcus Green' }, specs: [],
+      });
+      const results = await app.inject({ method: 'GET', url: `/api/auctions?q=${encodeURIComponent(title.slice(-36))}` });
+      expect(results.json().map((item: { slug: string }) => item.slug)).toEqual(expect.arrayContaining(slugs));
+      expect(results.json()).toHaveLength(2);
     } finally {
-      await client.end();
+      const client = new pg.Client({ connectionString: process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55432/auction_part_2' });
+      await client.connect();
+      try {
+        await client.query('DELETE FROM auctions WHERE title = $1', [title]);
+      } finally {
+        await client.end();
+      }
     }
-    const endedBid = await app.inject({
-      method: 'POST', url: `/api/auctions/${slug}/bids`,
-      payload: { userId: 7, amountCents: 200500 },
-    });
-    expect(endedBid.statusCode).toBe(409);
-    expect(endedBid.json()).toMatchObject({ error: 'This auction has ended' });
   });
 });

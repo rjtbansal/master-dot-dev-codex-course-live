@@ -6,6 +6,19 @@ export type DemoUser = {
   handle: string;
 };
 
+export const categories = ['GPUs', 'CPUs', 'Memory', 'Chassis', 'Networking', 'Cooling'] as const;
+
+export type CreateAuctionInput = {
+  userId: number;
+  title: string;
+  category: string;
+  description: string;
+  condition: string;
+  location: string;
+  startingPriceCents: number;
+  endsAt: string;
+};
+
 export type AuctionItem = {
   slug: string;
   title: string;
@@ -21,25 +34,6 @@ export type AuctionItem = {
   condition: string;
   description: string;
   specs: Array<[string, string]>;
-  bidHistory?: Bid[];
-};
-
-export type Bid = {
-  id: string;
-  amountCents: number;
-  createdAt: string;
-  bidder: DemoUser;
-};
-
-export type CreateAuctionInput = {
-  userId: number;
-  title: string;
-  category: string;
-  description: string;
-  condition: string;
-  location: string;
-  startingPriceCents: number;
-  endsAt: string;
 };
 
 async function getJson<T>(url: string): Promise<T> {
@@ -48,9 +42,10 @@ async function getJson<T>(url: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export function fetchAuctions(query = ''): Promise<AuctionItem[]> {
+export function fetchAuctions(query = '', category = ''): Promise<AuctionItem[]> {
   const params = new URLSearchParams();
   if (query.trim()) params.set('q', query.trim());
+  if (category) params.set('category', category);
   return getJson(`/api/auctions${params.size ? `?${params.toString()}` : ''}`);
 }
 
@@ -68,20 +63,12 @@ export async function createAuction(input: CreateAuctionInput): Promise<{ slug: 
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(input),
   });
-  const body = await response.json() as { slug?: string; error?: string };
-  if (!response.ok || !body.slug) throw new Error(body.error ?? `Request failed (${response.status})`);
+  const body = await response.json() as { slug?: string; error?: string; fields?: Record<string, string[]> };
+  if (!response.ok || !body.slug) {
+    const fieldErrors = Object.entries(body.fields ?? {}).map(([field, messages]) => `${field}: ${messages.join(', ')}`);
+    throw new Error(fieldErrors.length ? fieldErrors.join('. ') : body.error ?? `Request failed (${response.status})`);
+  }
   return { slug: body.slug };
-}
-
-export async function createBid(slug: string, input: { userId: number; amountCents: number }): Promise<Bid> {
-  const response = await fetch(`/api/auctions/${encodeURIComponent(slug)}/bids`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input),
-  });
-  const body = await response.json() as Bid & { error?: string };
-  if (!response.ok) throw new Error(body.error ?? `Request failed (${response.status})`);
-  return body;
 }
 
 export function parseDollarsToCents(value: string): number | null {
@@ -89,7 +76,7 @@ export function parseDollarsToCents(value: string): number | null {
   if (!/^\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
   const [dollars, fraction = ''] = normalized.split('.');
   const cents = Number(dollars) * 100 + Number(fraction.padEnd(2, '0'));
-  return Number.isSafeInteger(cents) && cents > 0 ? cents : null;
+  return Number.isSafeInteger(cents) && cents > 0 && cents <= 2_147_483_647 ? cents : null;
 }
 
 export function formatCurrency(cents: number): string {

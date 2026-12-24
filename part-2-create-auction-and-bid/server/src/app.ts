@@ -5,25 +5,23 @@ import { z } from 'zod';
 
 const connectionString = process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55432/auction_part_2';
 
-const listQuerySchema = z.object({ q: z.string().trim().max(100).optional() });
-const slugParamsSchema = z.object({ slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/) });
 const categorySchema = z.enum(['GPUs', 'CPUs', 'Memory', 'Chassis', 'Networking', 'Cooling']);
+const listQuerySchema = z.object({
+  q: z.string().trim().max(100).optional(),
+  category: categorySchema.optional(),
+});
+const slugParamsSchema = z.object({ slug: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/) });
 const createAuctionSchema = z.object({
-  userId: z.number().int().positive(),
+  userId: z.number().int().positive().max(2_147_483_647),
   title: z.string().trim().min(3).max(120),
   category: categorySchema,
   description: z.string().trim().min(10).max(4000),
   condition: z.string().trim().min(2).max(100),
   location: z.string().trim().min(2).max(100),
-  startingPriceCents: z.number().int().positive().max(1_000_000_000),
-  endsAt: z.string().datetime({ offset: true }),
-}).refine((auction) => Date.parse(auction.endsAt) > Date.now() + 60_000, {
-  message: 'Closing time must be in the future',
-  path: ['endsAt'],
-});
-const createBidSchema = z.object({
-  userId: z.number().int().positive(),
-  amountCents: z.number().int().positive().max(1_000_000_000),
+  startingPriceCents: z.number().int().positive().max(2_147_483_647),
+  endsAt: z.iso.datetime({ offset: true }).refine((value) => Date.parse(value) > Date.now(), {
+    message: 'Closing time must be in the future',
+  }),
 });
 
 const artByCategory = {
@@ -35,9 +33,10 @@ const artByCategory = {
   Cooling: 'cooling',
 } as const;
 
-function slugify(title: string): string {
-  return title.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 80) || 'auction';
+function auctionSlug(title: string): string {
+  const prefix = title.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 62).replace(/-+$/, '');
+  return `${prefix || 'auction'}-${randomUUID()}`;
 }
 
 type AuctionRow = {
@@ -58,28 +57,6 @@ type AuctionRow = {
   description: string;
   specs: Array<[string, string]>;
 };
-
-type BidRow = {
-  id: string;
-  amount_cents: number;
-  created_at: Date;
-  bidder_id: number;
-  bidder_display_name: string;
-  bidder_handle: string;
-};
-
-function toBid(row: BidRow) {
-  return {
-    id: row.id,
-    amountCents: row.amount_cents,
-    createdAt: row.created_at.toISOString(),
-    bidder: {
-      id: row.bidder_id,
-      displayName: row.bidder_display_name,
-      handle: row.bidder_handle,
-    },
-  };
-}
 
 const auctionSelect = `
   SELECT a.slug, a.title, a.kicker, a.category, a.art,
@@ -164,9 +141,10 @@ export function buildApp() {
     const query = parsed.data.q ?? '';
     const result = await pool.query<AuctionRow>(
       `${auctionSelect}
-       WHERE $1 = '' OR concat_ws(' ', a.title, a.kicker, a.category) ILIKE '%' || $1 || '%'
+       WHERE ($1 = '' OR strpos(lower(concat_ws(' ', a.title, a.kicker, a.category)), lower($1)) > 0)
+         AND ($2::text IS NULL OR a.category = $2)
        ORDER BY a.ends_at ASC, a.id ASC`,
-      [query],
+      [query, parsed.data.category ?? null],
     );
     return result.rows.map(toAuction);
   });
@@ -184,18 +162,7 @@ export function buildApp() {
     if (!result.rows[0]) {
       return reply.code(404).send({ error: 'Auction not found' });
     }
-    const bids = await pool.query<BidRow>(
-      `SELECT b.id::text, b.amount_cents, b.created_at,
-         bidder.id AS bidder_id, bidder.display_name AS bidder_display_name,
-         bidder.handle AS bidder_handle
-       FROM bids b
-       JOIN users bidder ON bidder.id = b.bidder_user_id
-       JOIN auctions a ON a.id = b.auction_id
-       WHERE a.slug = $1
-       ORDER BY b.created_at DESC, b.id DESC`,
-      [parsed.data.slug],
-    );
-    return { ...toAuction(result.rows[0]), bidHistory: bids.rows.map(toBid) };
+    return toAuction(result.rows[0]);
   });
 
   app.post('/api/auctions', async (request, reply) => {
@@ -208,94 +175,23 @@ export function buildApp() {
     }
 
     const auction = parsed.data;
-    const baseSlug = slugify(auction.title);
-    const existing = await pool.query('SELECT 1 FROM auctions WHERE slug = $1', [baseSlug]);
-    const slug = existing.rowCount ? `${baseSlug}-${randomUUID().slice(0, 8)}` : baseSlug;
+    const slug = auctionSlug(auction.title);
     const result = await pool.query<{ slug: string }>(
       `INSERT INTO auctions (
          slug, seller_user_id, title, kicker, category, art, starting_price_cents,
-         ends_at, location, condition, description, specs
+         ends_at, location, condition, description
        )
-       SELECT $1, u.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, '[]'::jsonb
-       FROM users u WHERE u.id = $11
+       SELECT $1, u.id, $2, $3, $4, $5, $6, $7, $8, $9, $10
+       FROM users u WHERE u.id = $11 AND $7::timestamptz > clock_timestamp()
        RETURNING slug`,
-      [
-        slug,
-        auction.title,
-        `Fresh listing from ${auction.location}`,
-        auction.category,
-        artByCategory[auction.category],
-        auction.startingPriceCents,
-        auction.endsAt,
-        auction.location,
-        auction.condition,
-        auction.description,
-        auction.userId,
-      ],
+      [slug, auction.title, `Fresh listing from ${auction.location}`, auction.category,
+        artByCategory[auction.category], auction.startingPriceCents, auction.endsAt,
+        auction.location, auction.condition, auction.description, auction.userId],
     );
     if (!result.rows[0]) {
-      return reply.code(400).send({ error: 'Unknown active user' });
+      return reply.code(400).send({ error: 'Select a valid seller and a future closing time' });
     }
     return reply.code(201).send({ slug: result.rows[0].slug });
-  });
-
-  app.post('/api/auctions/:slug/bids', async (request, reply) => {
-    const params = slugParamsSchema.safeParse(request.params);
-    const body = createBidSchema.safeParse(request.body);
-    if (!params.success || !body.success) {
-      return reply.code(400).send({ error: 'Invalid bid' });
-    }
-
-    const auctionResult = await pool.query<{
-      id: string;
-      seller_user_id: number;
-      ends_at: Date;
-      current_price_cents: number;
-    }>(
-      `SELECT a.id::text, a.seller_user_id, a.ends_at,
-         COALESCE(max(b.amount_cents), a.starting_price_cents)::int AS current_price_cents
-       FROM auctions a
-       LEFT JOIN bids b ON b.auction_id = a.id
-       WHERE a.slug = $1
-       GROUP BY a.id`,
-      [params.data.slug],
-    );
-    const auction = auctionResult.rows[0];
-    if (!auction) return reply.code(404).send({ error: 'Auction not found' });
-
-    const bidderResult = await pool.query<{ id: number; display_name: string; handle: string }>(
-      'SELECT id, display_name, handle FROM users WHERE id = $1',
-      [body.data.userId],
-    );
-    const bidder = bidderResult.rows[0];
-    if (!bidder) return reply.code(400).send({ error: 'Unknown active user' });
-    if (auction.seller_user_id === bidder.id) {
-      return reply.code(409).send({ error: 'Sellers cannot bid on their own auctions' });
-    }
-    if (auction.ends_at.getTime() <= Date.now()) {
-      return reply.code(409).send({ error: 'This auction has ended' });
-    }
-
-    const minimumBidCents = auction.current_price_cents + 100;
-    if (body.data.amountCents < minimumBidCents) {
-      return reply.code(409).send({
-        error: 'Bid must be at least $1 above the current amount',
-        minimumBidCents,
-      });
-    }
-
-    const inserted = await pool.query<{ id: string; amount_cents: number; created_at: Date }>(
-      `INSERT INTO bids (auction_id, bidder_user_id, amount_cents)
-       VALUES ($1, $2, $3)
-       RETURNING id::text, amount_cents, created_at`,
-      [auction.id, bidder.id, body.data.amountCents],
-    );
-    return reply.code(201).send(toBid({
-      ...inserted.rows[0],
-      bidder_id: bidder.id,
-      bidder_display_name: bidder.display_name,
-      bidder_handle: bidder.handle,
-    }));
   });
 
   app.addHook('onClose', async () => pool.end());
