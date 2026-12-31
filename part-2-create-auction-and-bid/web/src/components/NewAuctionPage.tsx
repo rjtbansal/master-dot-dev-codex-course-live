@@ -75,7 +75,7 @@ export function NewAuctionPage({ activeUser }: { activeUser: DemoUser | null }) 
           <legend>Auction details</legend>
           <div className="form-grid">
             <label>Starting price (USD)<span className="money-input"><span aria-hidden="true">$</span><input name="startingPrice" required inputMode="decimal" placeholder="1250.00" /></span></label>
-            <label>Closing time (local)<input name="endsAt" type="datetime-local" required defaultValue={defaultEnd} /></label>
+            <label>Closing time (local)<input name="endsAt" type="datetime-local" step="1" required defaultValue={defaultEnd} /></label>
             <label className="wide">Item location<input name="location" required minLength={2} maxLength={100} placeholder="Chicago, IL" /></label>
           </div>
         </fieldset>

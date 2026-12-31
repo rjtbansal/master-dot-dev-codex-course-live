@@ -6,6 +6,7 @@
     "web"
   ],
   "scripts": {
+    "test:bidding-war": "tsx tests/bidding-war.mts",
     "db:up": "../scripts/workshop-db up auction_part_2",
     "db:down": "../scripts/workshop-db drop auction_part_2",
     "db:reset": "npm run db:down && npm run db:up && npm run migrate",
@@ -15,6 +16,7 @@
     "test": "DATABASE_URL=postgres://auction:auction@localhost:55432/auction_part_2 npm run test --workspace server && npm run test --workspace web"
   },
   "devDependencies": {
-    "concurrently": "^9.2.1"
+    "concurrently": "^9.2.1",
+    "playwright": "^1.62.1"
   }
 }
