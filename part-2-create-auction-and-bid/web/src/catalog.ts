@@ -96,12 +96,14 @@ export async function createAuction(input: CreateAuctionInput): Promise<{ slug: 
   return { slug: body.slug };
 }
 
+export const maxAmountCents = 2_147_483_647;
+
 export function parseDollarsToCents(value: string): number | null {
   const normalized = value.trim();
   if (!/^\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
   const [dollars, fraction = ''] = normalized.split('.');
   const cents = Number(dollars) * 100 + Number(fraction.padEnd(2, '0'));
-  return Number.isSafeInteger(cents) && cents > 0 && cents <= 2_147_483_647 ? cents : null;
+  return Number.isSafeInteger(cents) && cents > 0 && cents <= maxAmountCents ? cents : null;
 }
 
 export function formatCurrency(cents: number): string {

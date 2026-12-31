@@ -186,6 +186,8 @@ footer { border-top: 1px solid var(--line); background: var(--surface-soft); col
 }
 
 .bid-form input:disabled { color: var(--muted); cursor: not-allowed; }
+.bid-form > div:focus-within { border-color: var(--accent); }
+.bid-form > div:has(input[aria-invalid="true"]) { border-color: #b42318; }
 .bid-form button:disabled { cursor: not-allowed; opacity: .55; }
 .bid-form .bid-guidance { margin: 7px 0 0; color: var(--muted); font-size: 11px; }
 .bid-form .bid-message { margin: 8px 0 0; font-size: 12px; font-weight: 700; }
