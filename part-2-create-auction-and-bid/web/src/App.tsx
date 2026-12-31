@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 
 import {
+  type AuctionDetail,
   type AuctionItem,
   type DemoUser,
   fetchAuction,
@@ -9,6 +10,8 @@ import {
   formatCurrency,
   formatTimeLeft,
 } from './catalog';
+import { BidForm } from './components/BidForm';
+import { BidHistory } from './components/BidHistory';
 import { NewAuctionPage } from './components/NewAuctionPage';
 import { ProductArt } from './components/ProductArt';
 import { ProductCard } from './components/ProductCard';
@@ -52,13 +55,19 @@ function SearchPage({ query, category }: { query: string; category: string }) {
   return <main className="search-page container"><div className="breadcrumbs"><a href="/">Home</a><span>/</span><span>Search</span></div><div className="search-heading"><div><p className="eyebrow">Catalog</p><h1>{query ? `Results for “${query}”` : (category || 'All auctions')}</h1><p>{items ? `${items.length} ${items.length === 1 ? 'auction' : 'auctions'}` : 'Searching…'}</p></div><select aria-label="Sort auctions" value={sort} onChange={(event) => setSort(event.target.value)}><option value="ending">Ending soonest</option><option value="price">Price: low to high</option><option value="bids">Most bids</option></select></div>{error ? <Status message={error} error /> : !items ? <Status message="Searching auctions…" /> : items.length ? <div className="product-grid search-results">{sortedItems.map((item) => <ProductCard key={item.slug} item={item} />)}</div> : <div className="empty-state"><h2>No equipment found</h2><p>Try a broader term, like “GPU” or “memory.”</p><a href="/search">View all auctions</a></div>}</main>;
 }
 
-function ItemPage({ slug }: { slug: string }) {
-  const [item, setItem] = useState<AuctionItem | null>(null);
+function ItemPage({ slug, activeUser }: { slug: string; activeUser: DemoUser | null }) {
+  const [snapshot, setSnapshot] = useState<{ item: AuctionDetail; receivedAt: number } | null>(null);
+  const [clock, setClock] = useState(() => performance.now());
   const [error, setError] = useState('');
 
   async function loadAuction() {
     const auction = await fetchAuction(slug);
-    setItem(auction);
+    const next = { item: auction, receivedAt: performance.now() };
+    setSnapshot((previous) => {
+      if (previous?.item.slug === slug && previous.item.bidCount > auction.bidCount) return previous;
+      if (previous?.item.slug === slug && previous.item.serverNow > auction.serverNow) return previous;
+      return next;
+    });
     document.title = `${auction.title} · Auction House`;
   }
 
@@ -67,11 +76,55 @@ function ItemPage({ slug }: { slug: string }) {
     void loadAuction().catch(() => setError('Auction not found or unavailable.'));
   }, [slug]);
 
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(performance.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const item = snapshot?.item;
+  const serverNow = item ? Date.parse(item.serverNow) : 0;
+  const estimatedNow = serverNow + Math.max(0, clock - (snapshot?.receivedAt ?? clock));
+  const endsAt = item ? Date.parse(item.endsAt) : Infinity;
+  const ended = estimatedNow >= endsAt;
+
+  useEffect(() => {
+    if (ended && serverNow < endsAt) {
+      void loadAuction().catch(() => setError('Could not refresh the ended auction.'));
+    }
+  }, [ended, serverNow, endsAt, slug]);
+
   if (error) return <Status message={error} error />;
   if (!item) return <Status message="Loading auction…" />;
-  const timeLeft = formatTimeLeft(item.endsAt);
+  const timeLeft = formatTimeLeft(item.endsAt, estimatedNow);
 
-  return <main className="item-page container"><div className="breadcrumbs"><a href="/">Home</a><span>/</span><a href={`/search?category=${encodeURIComponent(item.category)}`}>{item.category}</a><span>/</span><span>{item.title}</span></div><div className="item-layout"><div className="item-gallery"><ProductArt kind={item.art} label={`Illustration of ${item.title}`} /><div className="thumbnail-row"><button className="selected"><ProductArt kind={item.art} label="Main view" /></button><button><span>+</span><small>More photos soon</small></button></div></div><section className="item-summary"><p className="product-category">{item.category} · {item.condition}</p><h1>{item.title}</h1><p className="item-kicker">{item.kicker}</p><div className="auction-panel"><div className="current-price"><span>{item.bidCount ? 'Current bid' : 'Starting price'}</span><strong>{formatCurrency(item.currentPriceCents)}</strong><small>{item.bidCount} {item.bidCount === 1 ? 'bid' : 'bids'}</small></div><div className="bidder"><span>Current bidder</span><strong>{item.currentBidder ? `@${item.currentBidder}` : 'No bids yet'}</strong></div><div className="ending"><span>Time left</span><strong>{timeLeft}</strong><time dateTime={item.endsAt}>{new Date(item.endsAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</time></div></div><div className="seller-card"><span className="seller-avatar">{item.seller.displayName.charAt(0)}</span><div><small>Sold by</small><strong>{item.seller.displayName}</strong><span>@{item.seller.handle} · {item.location}</span></div></div></section></div><div className={`item-details-grid${item.specs.length ? '' : ' details-only'}`}><section><p className="eyebrow">About this item</p><h2>The details</h2><p>{item.description}</p></section>{item.specs.length > 0 && <section className="spec-list"><p className="eyebrow">Specifications</p>{item.specs.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</section>}</div></main>;
+  return (
+    <main className="item-page container">
+      <div className="breadcrumbs"><a href="/">Home</a><span>/</span><a href={`/search?category=${encodeURIComponent(item.category)}`}>{item.category}</a><span>/</span><span>{item.title}</span></div>
+      <div className="item-layout">
+        <div className="item-gallery">
+          <ProductArt kind={item.art} label={`Illustration of ${item.title}`} />
+          <div className="thumbnail-row"><button className="selected"><ProductArt kind={item.art} label="Main view" /></button><button><span>+</span><small>More photos soon</small></button></div>
+        </div>
+        <section className="item-summary">
+          <p className="product-category">{item.category} · {item.condition}</p>
+          <h1>{item.title}</h1>
+          <p className="item-kicker">{item.kicker}</p>
+          <div className="auction-panel">
+            <div className="current-price"><span>{item.bidCount ? 'Highest bid' : 'Starting price'}</span><strong>{formatCurrency(item.currentPriceCents)}</strong><small>{item.bidCount} {item.bidCount === 1 ? 'bid' : 'bids'}</small></div>
+            <div className="bidder"><span>Highest bidder</span><strong>{item.currentBidder ? `@${item.currentBidder}` : 'No bids yet'}</strong></div>
+            <div className="ending"><span>Time left</span><strong>{timeLeft}</strong><time dateTime={item.endsAt}>{new Date(item.endsAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</time></div>
+            <BidForm item={item} activeUser={activeUser} ended={ended} onRefresh={loadAuction} />
+          </div>
+          <div className="seller-card"><span className="seller-avatar">{item.seller.displayName.charAt(0)}</span><div><small>Sold by</small><strong>{item.seller.displayName}</strong><span>@{item.seller.handle} · {item.location}</span></div></div>
+        </section>
+      </div>
+      <BidHistory bids={item.bidHistory} />
+      <div className={`item-details-grid${item.specs.length ? '' : ' details-only'}`}>
+        <section><p className="eyebrow">About this item</p><h2>The details</h2><p>{item.description}</p></section>
+        {item.specs.length > 0 && <section className="spec-list"><p className="eyebrow">Specifications</p>{item.specs.map(([label, value]) => <div key={label}><span>{label}</span><strong>{value}</strong></div>)}</section>}
+      </div>
+    </main>
+  );
 }
 
 export function App() {
@@ -106,6 +159,6 @@ export function App() {
   let page = <HomePage />;
   if (path === '/auctions/new') page = <NewAuctionPage activeUser={activeUser} />;
   if (path === '/search') page = <SearchPage query={query} category={category} />;
-  if (path.startsWith('/items/')) page = <ItemPage slug={decodeURIComponent(path.slice('/items/'.length))} />;
+  if (path.startsWith('/items/')) page = <ItemPage slug={decodeURIComponent(path.slice('/items/'.length))} activeUser={activeUser} />;
   return <div className="app-shell"><SiteHeader initialQuery={query} initialCategory={category} activeUser={activeUser} />{page}<footer><div className="container"><span>Auction House</span><UserSwitcher users={users} activeUserId={activeUserId} error={userError} onChange={switchUser} /></div></footer></div>;
 }

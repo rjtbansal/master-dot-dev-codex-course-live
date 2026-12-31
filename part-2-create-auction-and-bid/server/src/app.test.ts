@@ -35,12 +35,10 @@ describe('marketplace read API', () => {
 
     const searchResponse = await app.inject({ method: 'GET', url: '/api/auctions?q=memory' });
     expect(searchResponse.statusCode).toBe(200);
-    expect(searchResponse.json()).toHaveLength(1);
-    expect(searchResponse.json()[0]).toMatchObject({
+    expect(searchResponse.json()).toEqual(expect.arrayContaining([expect.objectContaining({
       slug: 'one-point-five-tb-ddr5-ecc',
-      currentPriceCents: 689000,
-      bidCount: 0,
-    });
+      startingPriceCents: 689000,
+    })]));
   });
 
   it('returns auction details by slug', async () => {
@@ -58,12 +56,81 @@ describe('marketplace read API', () => {
   it('supports category filters and rejects invalid query parameters', async () => {
     const filtered = await app.inject({ method: 'GET', url: '/api/auctions?q=H100&category=GPUs' });
     expect(filtered.statusCode).toBe(200);
-    expect(filtered.json()).toEqual([expect.objectContaining({ slug: 'nvidia-h100-sxm-80gb' })]);
+    expect(filtered.json()).toEqual(expect.arrayContaining([expect.objectContaining({ slug: 'nvidia-h100-sxm-80gb' })]));
 
     const invalid = await app.inject({ method: 'GET', url: '/api/auctions?category=unknown' });
     expect(invalid.statusCode).toBe(400);
     const missing = await app.inject({ method: 'GET', url: '/api/auctions/not-a-real-auction' });
     expect(missing.statusCode).toBe(404);
+  });
+});
+
+describe('bidding API', () => {
+  it('enforces minimums, sellers and deadlines and serializes competing bids', async () => {
+    const title = `Vitest bid target ${randomUUID()}`;
+    const client = new pg.Client({ connectionString: process.env.DATABASE_URL ?? 'postgres://auction:auction@localhost:55432/auction_part_2' });
+    await client.connect();
+    try {
+      const create = await app.inject({ method: 'POST', url: '/api/auctions', payload: {
+        userId: 1, title, category: 'GPUs', description: 'Equipment for bidding integration verification.',
+        condition: 'Bench tested', location: 'Toronto, ON', startingPriceCents: 10000,
+        endsAt: new Date(Date.now() + 3_600_000).toISOString(),
+      } });
+      expect(create.statusCode).toBe(201);
+      const { slug } = create.json<{ slug: string }>();
+      const bid = (userId: number, amountCents: number) => app.inject({
+        method: 'POST', url: `/api/auctions/${slug}/bids`, payload: { userId, amountCents },
+      });
+
+      expect((await bid(1, 10000)).statusCode).toBe(409);
+      expect((await bid(99999, 10000)).statusCode).toBe(400);
+      expect((await bid(2, 10000.5)).statusCode).toBe(400);
+      const low = await bid(2, 9999);
+      expect(low.statusCode).toBe(409);
+      expect(low.json()).toMatchObject({ minimumBidCents: 10000 });
+
+      const first = await bid(2, 10000);
+      expect(first.statusCode).toBe(201);
+      expect(first.json()).toMatchObject({ amountCents: 10000, bidder: { id: 2 } });
+      const selfIncrease = await bid(2, 10100);
+      expect(selfIncrease.statusCode).toBe(201);
+
+      const simultaneous = await Promise.all([bid(3, 10200), bid(4, 10200)]);
+      expect(simultaneous.map((response) => response.statusCode).sort()).toEqual([201, 409]);
+      const winner = simultaneous.find((response) => response.statusCode === 201)!;
+      const winnerId = winner.json<{ bidder: { id: number } }>().bidder.id;
+      const rejected = simultaneous.find((response) => response.statusCode === 409)!;
+      expect(rejected.json()).toMatchObject({ minimumBidCents: 10300 });
+
+      const detail = await app.inject({ method: 'GET', url: `/api/auctions/${slug}` });
+      expect(detail.json()).toMatchObject({
+        currentPriceCents: 10200, bidCount: 3,
+        bidHistory: [
+          { amountCents: 10200, bidder: { id: winnerId }, createdAt: expect.any(String) },
+          { amountCents: 10100, bidder: { id: 2 }, createdAt: expect.any(String) },
+          { amountCents: 10000, bidder: { id: 2 }, createdAt: expect.any(String) },
+        ],
+      });
+      expect(detail.json().currentBidder).toBe(winner.json().bidder.handle);
+
+      // Hold the auction lock until after the closing time to exercise the database-clock check.
+      await client.query('UPDATE auctions SET ends_at = clock_timestamp() + interval \'300 milliseconds\' WHERE slug = $1', [slug]);
+      await client.query('BEGIN');
+      await client.query('SELECT id FROM auctions WHERE slug = $1 FOR UPDATE', [slug]);
+      const waitingBid = bid(5, 10300);
+      await client.query('SELECT pg_sleep(0.4)');
+      await client.query('COMMIT');
+      const late = await waitingBid;
+      expect(late.statusCode).toBe(409);
+      expect(late.json()).toMatchObject({ error: 'This auction has ended' });
+      const ended = await app.inject({ method: 'GET', url: `/api/auctions/${slug}` });
+      expect(ended.json()).toMatchObject({ currentPriceCents: 10200, bidCount: 3 });
+      expect(Date.parse(ended.json().serverNow)).toBeGreaterThanOrEqual(Date.parse(ended.json().endsAt));
+    } finally {
+      await client.query('ROLLBACK');
+      await client.query('DELETE FROM auctions WHERE title = $1', [title]);
+      await client.end();
+    }
   });
 });
 

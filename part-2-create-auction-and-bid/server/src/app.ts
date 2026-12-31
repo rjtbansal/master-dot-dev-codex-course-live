@@ -23,6 +23,10 @@ const createAuctionSchema = z.object({
     message: 'Closing time must be in the future',
   }),
 });
+const createBidSchema = z.object({
+  userId: z.number().int().positive().max(2_147_483_647),
+  amountCents: z.number().int().positive().max(2_147_483_647),
+});
 
 const artByCategory = {
   GPUs: 'gpu',
@@ -40,15 +44,18 @@ function auctionSlug(title: string): string {
 }
 
 type AuctionRow = {
+  auction_id: string;
   slug: string;
   title: string;
   kicker: string;
   category: string;
   art: string;
   current_price_cents: number;
+  starting_price_cents: number;
   bid_count: number;
   current_bidder: string | null;
   ends_at: Date;
+  server_now: Date;
   seller_id: number;
   seller_display_name: string;
   seller_handle: string;
@@ -58,8 +65,20 @@ type AuctionRow = {
   specs: Array<[string, string]>;
 };
 
+type Bid = {
+  id: string;
+  amountCents: number;
+  createdAt: string;
+  bidder: { id: number; displayName: string; handle: string };
+};
+
+type BidResult =
+  | { status: 201; body: Bid }
+  | { status: 400 | 404 | 409; body: { error: string; minimumBidCents?: number } };
+
 const auctionSelect = `
-  SELECT a.slug, a.title, a.kicker, a.category, a.art,
+  SELECT a.id::text AS auction_id, a.slug, a.title, a.kicker, a.category, a.art,
+    a.starting_price_cents, statement_timestamp() AS server_now,
     COALESCE(top_bid.amount_cents, a.starting_price_cents)::int AS current_price_cents,
     COALESCE(bid_totals.bid_count, 0)::int AS bid_count,
     top_bid.bidder_handle AS current_bidder,
@@ -88,9 +107,11 @@ function toAuction(row: AuctionRow) {
     category: row.category,
     art: row.art,
     currentPriceCents: row.current_price_cents,
+    startingPriceCents: row.starting_price_cents,
     bidCount: row.bid_count,
     currentBidder: row.current_bidder,
     endsAt: row.ends_at.toISOString(),
+    serverNow: row.server_now.toISOString(),
     seller: {
       id: row.seller_id,
       displayName: row.seller_display_name,
@@ -100,6 +121,68 @@ function toAuction(row: AuctionRow) {
     condition: row.condition,
     description: row.description,
     specs: row.specs,
+  };
+}
+
+async function placeBid(client: pg.PoolClient, slug: string, bid: z.infer<typeof createBidSchema>): Promise<BidResult> {
+  // Serialize bid decisions for this auction before reading its latest accepted bid.
+  const auctionResult = await client.query<{
+    id: string;
+    seller_user_id: number;
+    starting_price_cents: number;
+  }>(
+    `SELECT id::text, seller_user_id, starting_price_cents
+     FROM auctions WHERE slug = $1 FOR UPDATE`,
+    [slug],
+  );
+  const auction = auctionResult.rows[0];
+  if (!auction) return { status: 404, body: { error: 'Auction not found' } };
+
+  const bidderResult = await client.query<{ id: number; display_name: string; handle: string }>(
+    'SELECT id, display_name, handle FROM users WHERE id = $1', [bid.userId],
+  );
+  const bidder = bidderResult.rows[0];
+  if (!bidder) return { status: 400, body: { error: 'Unknown active user' } };
+  if (auction.seller_user_id === bidder.id) {
+    return { status: 409, body: { error: 'Sellers cannot bid on their own auctions' } };
+  }
+
+  // This separate statement sees bids committed by any earlier lock holder.
+  const current = await client.query<{ highest_bid_cents: number | null; ended: boolean }>(
+    `SELECT max(amount_cents)::int AS highest_bid_cents,
+       clock_timestamp() >= (SELECT ends_at FROM auctions WHERE id = $1) AS ended
+     FROM bids WHERE auction_id = $1`,
+    [auction.id],
+  );
+  const { highest_bid_cents: highest, ended } = current.rows[0];
+  if (ended) return { status: 409, body: { error: 'This auction has ended' } };
+
+  const minimumBidCents = highest === null ? auction.starting_price_cents : highest + 100;
+  if (bid.amountCents < minimumBidCents) {
+    return {
+      status: 409,
+      body: { error: highest === null ? 'Bid must meet the starting price' : 'Bid must be at least $1 above the highest bid', minimumBidCents },
+    };
+  }
+
+  // Use the database clock at insertion, including time spent waiting for the lock.
+  const inserted = await client.query<{ id: string; amount_cents: number; created_at: Date }>(
+    `WITH decision AS MATERIALIZED (SELECT clock_timestamp() AS accepted_at)
+     INSERT INTO bids (auction_id, bidder_user_id, amount_cents, created_at)
+     SELECT a.id, $2, $3, accepted_at FROM decision JOIN auctions a ON a.id = $1
+     WHERE accepted_at < a.ends_at
+     RETURNING id::text, amount_cents, created_at`,
+    [auction.id, bidder.id, bid.amountCents],
+  );
+  const row = inserted.rows[0];
+  if (!row) return { status: 409, body: { error: 'This auction has ended' } };
+
+  return {
+    status: 201,
+    body: {
+      id: row.id, amountCents: row.amount_cents, createdAt: row.created_at.toISOString(),
+      bidder: { id: bidder.id, displayName: bidder.display_name, handle: bidder.handle },
+    },
   };
 }
 
@@ -155,14 +238,22 @@ export function buildApp() {
       return reply.code(400).send({ error: 'Invalid auction slug' });
     }
 
-    const result = await pool.query<AuctionRow>(
-      `${auctionSelect} WHERE a.slug = $1`,
+    const result = await pool.query<AuctionRow & { bid_history: Bid[] }>(
+      `WITH selected AS (${auctionSelect} WHERE a.slug = $1)
+       SELECT selected.*, COALESCE((
+         SELECT json_agg(json_build_object(
+           'id', b.id::text, 'amountCents', b.amount_cents, 'createdAt', b.created_at,
+           'bidder', json_build_object('id', u.id, 'displayName', u.display_name, 'handle', u.handle)
+         ) ORDER BY b.created_at DESC, b.id DESC)
+         FROM bids b JOIN users u ON u.id = b.bidder_user_id
+         WHERE b.auction_id = selected.auction_id::bigint
+       ), '[]'::json) AS bid_history FROM selected`,
       [parsed.data.slug],
     );
     if (!result.rows[0]) {
       return reply.code(404).send({ error: 'Auction not found' });
     }
-    return toAuction(result.rows[0]);
+    return { ...toAuction(result.rows[0]), bidHistory: result.rows[0].bid_history };
   });
 
   app.post('/api/auctions', async (request, reply) => {
@@ -192,6 +283,25 @@ export function buildApp() {
       return reply.code(400).send({ error: 'Select a valid seller and a future closing time' });
     }
     return reply.code(201).send({ slug: result.rows[0].slug });
+  });
+
+  app.post('/api/auctions/:slug/bids', async (request, reply) => {
+    const params = slugParamsSchema.safeParse(request.params);
+    const body = createBidSchema.safeParse(request.body);
+    if (!params.success || !body.success) return reply.code(400).send({ error: 'Invalid bid' });
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      const result = await placeBid(client, params.data.slug, body.data);
+      await client.query('COMMIT');
+      return reply.code(result.status).send(result.body);
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
+    }
   });
 
   app.addHook('onClose', async () => pool.end());

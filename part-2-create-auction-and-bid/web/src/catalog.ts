@@ -26,15 +26,26 @@ export type AuctionItem = {
   category: string;
   art: ProductArtKind;
   currentPriceCents: number;
+  startingPriceCents: number;
   bidCount: number;
   currentBidder: string | null;
   endsAt: string;
+  serverNow: string;
   seller: DemoUser;
   location: string;
   condition: string;
   description: string;
   specs: Array<[string, string]>;
 };
+
+export type Bid = {
+  id: string;
+  amountCents: number;
+  createdAt: string;
+  bidder: DemoUser;
+};
+
+export type AuctionDetail = AuctionItem & { bidHistory: Bid[] };
 
 async function getJson<T>(url: string): Promise<T> {
   const response = await fetch(url);
@@ -49,8 +60,22 @@ export function fetchAuctions(query = '', category = ''): Promise<AuctionItem[]>
   return getJson(`/api/auctions${params.size ? `?${params.toString()}` : ''}`);
 }
 
-export function fetchAuction(slug: string): Promise<AuctionItem> {
+export function fetchAuction(slug: string): Promise<AuctionDetail> {
   return getJson(`/api/auctions/${encodeURIComponent(slug)}`);
+}
+
+export async function createBid(slug: string, userId: number, amountCents: number): Promise<Bid> {
+  const response = await fetch(`/api/auctions/${encodeURIComponent(slug)}/bids`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ userId, amountCents }),
+  });
+  const body = await response.json() as Bid & { error?: string; minimumBidCents?: number };
+  if (!response.ok) {
+    const minimum = body.minimumBidCents === undefined ? '' : `. Minimum bid is ${formatCurrency(body.minimumBidCents)}`;
+    throw new Error(`${body.error ?? `Request failed (${response.status})`}${minimum}`);
+  }
+  return body;
 }
 
 export function fetchUsers(): Promise<DemoUser[]> {
