@@ -8,10 +8,10 @@ const base = 'http://localhost:5102';
 const startingDollars = 100;
 const auctionDurationMs = 30_000;
 const users = [
-  { id: 1, name: 'Avery' },
-  { id: 2, name: 'Maya' },
-  { id: 3, name: 'Theo' },
-  { id: 4, name: 'Priya' },
+  { id: 1, name: 'Avery Chen', role: 'Seller' },
+  { id: 2, name: 'Maya Thompson', role: 'Bidder' },
+  { id: 3, name: 'Theo Brooks', role: 'Bidder' },
+  { id: 4, name: 'Priya Shah', role: 'Bidder' },
 ];
 const browser = await chromium.launch({ channel: 'chrome', headless: false });
 
@@ -44,16 +44,41 @@ async function prepareParticipants() {
 
   const participants = await Promise.all(windows.map(async ({ page }, index) => {
     const user = users[index];
-    await page.goto(base + (index === 0 ? '/auctions/new' : '/'));
+    await page.goto(base + (user.role === 'Seller' ? '/auctions/new' : '/'));
     await page.locator('#active-user').selectOption(String(user.id));
     await page.locator('.sign-in').filter({ hasText: user.name }).waitFor();
+    await showIdentity({ page, user });
     return { page, user };
   }));
   const [seller, ...bidders] = participants;
   return { seller, bidders };
 }
 
-type Participant = { page: Page; user: { id: number; name: string } };
+type Participant = { page: Page; user: typeof users[number] };
+
+async function showIdentity({ page, user }: Participant) {
+  await page.locator('.sign-in').filter({ hasText: user.name }).waitFor();
+  await page.locator('#active-user').evaluate((select: HTMLSelectElement, sellerId) => {
+    const tile = document.createElement('aside');
+    tile.id = 'simulation-identity';
+    Object.assign(tile.style, {
+      position: 'fixed', top: '10px', right: '10px', zIndex: '9999',
+      color: 'white', padding: '9px 14px', borderRadius: '10px',
+      font: 'bold 15px/1.4 system-ui, sans-serif',
+      boxShadow: '0 3px 12px #0003', pointerEvents: 'none',
+    });
+    document.body.append(tile);
+    select.addEventListener('change', () => {
+      const seller = Number(select.value) === sellerId;
+      const name = select.selectedOptions[0].textContent?.split(' (@')[0];
+      tile.textContent = `${name} · ${seller ? 'Seller' : 'Bidder'}`;
+      tile.style.background = seller ? '#713f12' : '#173b64';
+    });
+    select.dispatchEvent(new Event('change'));
+  }, users[0].id);
+  const tile = page.locator('#simulation-identity');
+  await tile.filter({ hasText: `${user.name} · ${user.role}` }).waitFor();
+}
 
 async function publishAuction(page: Page) {
   await page.getByLabel('Title', { exact: true }).fill('30-second bidding war ' + Date.now());
@@ -187,16 +212,17 @@ function verifyHistory(detail: AuctionDetail, accepted: Bid[], highest: number) 
 
 async function run() {
   const { seller, bidders } = await prepareParticipants();
+  const participants = [seller, ...bidders];
   const auction = await publishAuction(seller.page);
   await Promise.all(bidders.map(async ({ page }) => {
     await page.goto(auction.url);
     await page.locator('#bid:enabled').waitFor();
   }));
 
+  await Promise.all(participants.map(showIdentity));
   const rounds = await compete(bidders, auction);
   const accepted = rounds.flatMap(round => round.accepted);
   const highest = rounds.at(-1)!.highest;
-  const participants = [seller, ...bidders];
   await Promise.all(participants.map(verifyClosed));
   await verifyLateBid(bidders[0], auction, highest);
 
@@ -207,6 +233,7 @@ async function run() {
   await Promise.all(participants.map(async participant => {
     const { page } = participant;
     await page.reload();
+    await showIdentity(participant);
     await verifyClosed(participant);
     assert.equal(await page.locator('.bid-history-list article').count(), accepted.length);
     assert.equal(await page.locator('.bidder strong').innerText(), '@' + detail.currentBidder);
