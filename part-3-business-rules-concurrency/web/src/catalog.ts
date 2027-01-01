@@ -6,30 +6,7 @@ export type DemoUser = {
   handle: string;
 };
 
-export type AuctionItem = {
-  slug: string;
-  title: string;
-  kicker: string;
-  category: string;
-  art: ProductArtKind;
-  currentPriceCents: number;
-  bidCount: number;
-  currentBidder: string | null;
-  endsAt: string;
-  seller: DemoUser;
-  location: string;
-  condition: string;
-  description: string;
-  specs: Array<[string, string]>;
-  bidHistory?: Bid[];
-};
-
-export type Bid = {
-  id: string;
-  amountCents: number;
-  createdAt: string;
-  bidder: DemoUser;
-};
+export const categories = ['GPUs', 'CPUs', 'Memory', 'Chassis', 'Networking', 'Cooling'] as const;
 
 export type CreateAuctionInput = {
   userId: number;
@@ -42,28 +19,33 @@ export type CreateAuctionInput = {
   endsAt: string;
 };
 
-export type BidConflictCode = 'AUCTION_CLOSED' | 'BID_TOO_LOW' | 'SELLER_CANNOT_BID';
-
-type BidConflictBody = {
-  code: BidConflictCode;
-  error: string;
+export type AuctionItem = {
+  slug: string;
+  title: string;
+  kicker: string;
+  category: string;
+  art: ProductArtKind;
   currentPriceCents: number;
-  minimumBidCents: number;
+  startingPriceCents: number;
+  bidCount: number;
+  currentBidder: string | null;
   endsAt: string;
+  serverNow: string;
+  seller: DemoUser;
+  location: string;
+  condition: string;
+  description: string;
+  specs: Array<[string, string]>;
 };
 
-export class BidConflictError extends Error {
-  constructor(
-    message: string,
-    readonly code: BidConflictCode,
-    readonly currentPriceCents: number,
-    readonly minimumBidCents: number,
-    readonly endsAt: string,
-  ) {
-    super(message);
-    this.name = 'BidConflictError';
-  }
-}
+export type Bid = {
+  id: string;
+  amountCents: number;
+  createdAt: string;
+  bidder: DemoUser;
+};
+
+export type AuctionDetail = AuctionItem & { bidHistory: Bid[] };
 
 async function getJson<T>(url: string): Promise<T> {
   const response = await fetch(url);
@@ -71,14 +53,44 @@ async function getJson<T>(url: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export function fetchAuctions(query = ''): Promise<AuctionItem[]> {
+export function fetchAuctions(query = '', category = ''): Promise<AuctionItem[]> {
   const params = new URLSearchParams();
   if (query.trim()) params.set('q', query.trim());
+  if (category) params.set('category', category);
   return getJson(`/api/auctions${params.size ? `?${params.toString()}` : ''}`);
 }
 
-export function fetchAuction(slug: string): Promise<AuctionItem> {
+export function fetchAuction(slug: string): Promise<AuctionDetail> {
   return getJson(`/api/auctions/${encodeURIComponent(slug)}`);
+}
+
+export type BidOutcome =
+  | { kind: 'accepted'; bid: Bid }
+  | { kind: 'conflict'; code: 'BID_TOO_LOW' | 'AUCTION_CLOSED' | 'SELF_BID'; error: string; minimumBidCents: number }
+  | { kind: 'rejected'; error: string }
+  | { kind: 'unconfirmed' };
+
+export async function createBid(slug: string, userId: number, amountCents: number): Promise<BidOutcome> {
+  try {
+    const response = await fetch(`/api/auctions/${encodeURIComponent(slug)}/bids`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ userId, amountCents }),
+    });
+    const body = await response.json();
+    if (response.status === 201 && body.bidder?.handle && body.amountCents === amountCents) {
+      return { kind: 'accepted', bid: body };
+    }
+    if (response.status === 409 && Number.isInteger(body.minimumBidCents)) {
+      return { kind: 'conflict', code: body.code, error: body.error, minimumBidCents: body.minimumBidCents };
+    }
+    if (response.status >= 400 && response.status < 500) {
+      return { kind: 'rejected', error: body.error ?? 'Bid rejected.' };
+    }
+  } catch {
+    // A lost response can follow a committed bid.
+  }
+  return { kind: 'unconfirmed' };
 }
 
 export function fetchUsers(): Promise<DemoUser[]> {
@@ -91,45 +103,22 @@ export async function createAuction(input: CreateAuctionInput): Promise<{ slug: 
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(input),
   });
-  const body = await response.json() as { slug?: string; error?: string };
-  if (!response.ok || !body.slug) throw new Error(body.error ?? `Request failed (${response.status})`);
+  const body = await response.json() as { slug?: string; error?: string; fields?: Record<string, string[]> };
+  if (!response.ok || !body.slug) {
+    const fieldErrors = Object.entries(body.fields ?? {}).map(([field, messages]) => `${field}: ${messages.join(', ')}`);
+    throw new Error(fieldErrors.length ? fieldErrors.join('. ') : body.error ?? `Request failed (${response.status})`);
+  }
   return { slug: body.slug };
 }
 
-export async function createBid(slug: string, input: { userId: number; amountCents: number }): Promise<Bid> {
-  const response = await fetch(`/api/auctions/${encodeURIComponent(slug)}/bids`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input),
-  });
-  const body = await response.json() as Bid & Partial<BidConflictBody>;
-  if (!response.ok) {
-    if (
-      response.status === 409
-      && body.code
-      && typeof body.currentPriceCents === 'number'
-      && typeof body.minimumBidCents === 'number'
-      && typeof body.endsAt === 'string'
-    ) {
-      throw new BidConflictError(
-        body.error ?? `Request failed (${response.status})`,
-        body.code,
-        body.currentPriceCents,
-        body.minimumBidCents,
-        body.endsAt,
-      );
-    }
-    throw new Error(body.error ?? `Request failed (${response.status})`);
-  }
-  return body;
-}
+export const maxAmountCents = 2_147_483_647;
 
 export function parseDollarsToCents(value: string): number | null {
   const normalized = value.trim();
   if (!/^\d+(?:\.\d{1,2})?$/.test(normalized)) return null;
   const [dollars, fraction = ''] = normalized.split('.');
   const cents = Number(dollars) * 100 + Number(fraction.padEnd(2, '0'));
-  return Number.isSafeInteger(cents) && cents > 0 ? cents : null;
+  return Number.isSafeInteger(cents) && cents > 0 && cents <= maxAmountCents ? cents : null;
 }
 
 export function formatCurrency(cents: number): string {

@@ -1,13 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  BidConflictError,
-  createBid,
-  formatCurrency,
-  formatTimeLeft,
-  parseDollarsToCents,
-} from './catalog';
-
-afterEach(() => vi.unstubAllGlobals());
+import { describe, expect, it } from 'vitest';
+import { formatCurrency, formatTimeLeft, parseDollarsToCents } from './catalog';
 
 describe('catalog formatting', () => {
   it('formats integer cents without losing fractional bids', () => {
@@ -21,35 +13,12 @@ describe('catalog formatting', () => {
     expect(formatTimeLeft('2026-08-20T11:59:00.000Z', now)).toBe('Ended');
   });
 
-  it('parses dollar input into exact integer cents', () => {
+  it('parses positive USD amounts into exact integer cents', () => {
     expect(parseDollarsToCents('1250')).toBe(125000);
     expect(parseDollarsToCents('1250.09')).toBe(125009);
+    expect(parseDollarsToCents('0.01')).toBe(1);
     expect(parseDollarsToCents('12.999')).toBeNull();
-  });
-});
-
-describe('bid API conflicts', () => {
-  it('exposes structured stale-bid metadata to the UI', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({
-      code: 'BID_TOO_LOW',
-      error: 'Bid must be at least $1 above the current amount',
-      currentPriceCents: 10_200,
-      minimumBidCents: 10_300,
-      endsAt: '2026-08-20T14:00:00.000Z',
-    }), {
-      status: 409,
-      headers: { 'content-type': 'application/json' },
-    })));
-
-    const error = await createBid('test-auction', { userId: 2, amountCents: 10_200 })
-      .catch((caught: unknown) => caught);
-
-    expect(error).toBeInstanceOf(BidConflictError);
-    expect(error).toMatchObject({
-      code: 'BID_TOO_LOW',
-      currentPriceCents: 10_200,
-      minimumBidCents: 10_300,
-      endsAt: '2026-08-20T14:00:00.000Z',
-    });
+    expect(parseDollarsToCents('0')).toBeNull();
+    expect(parseDollarsToCents('21474836.48')).toBeNull();
   });
 });
